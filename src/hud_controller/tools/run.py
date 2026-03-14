@@ -63,4 +63,18 @@ async def run(
             process.kill()
         except ProcessLookupError:
             pass
+        try:
+            await process.wait()
+        except (ProcessLookupError, ConnectionError):
+            pass
         raise TimeoutError(f"Command '{cmd}' timed out after {timeout} seconds") from exc
+    finally:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await process.wait()
+            except (ProcessLookupError, ConnectionError):
+                pass

@@ -1,6 +1,9 @@
 import asyncio
+import json
 import logging
 import os
+import sys
+from pathlib import Path
 
 import click
 from mcp.server.fastmcp import FastMCP  # type: ignore
@@ -221,34 +224,55 @@ async def grade_problem(
     )
 
     success, result = runner.run_grading()
+    compiled_ok = result.get("compiled", True)
+    result["tests_passed"] = success  # for pass rate: count True over N runs → pass rate X/N
 
     if success:
         logger.info("Grading successful!")
     else:
-        logger.error("Grading failed!")
+        logger.error("Grading failed! (compile=%s, tests=%s)", compiled_ok, success)
 
     grade = Grade(
-        subscores={"Tests": 1.0 if success else 0.0},
-        weights={"Tests": 1.0},
+        subscores={
+            "Compiles": 1.0 if compiled_ok else 0.0,
+            "Tests": 1.0 if success else 0.0,
+        },
+        weights={"Compiles": 0.5, "Tests": 0.5},
         metadata=result,
     )
 
     return grade
 
 
+def _metadata_for_debug(metadata: dict, junit_path: str) -> dict:
+    """Build a JSON-serializable dict for grade_metadata.json (no raw JUnit blob)."""
+    out = {"junit_path": junit_path}
+    for key in ("tests_total", "tests_passed", "tests_failed", "tests_pass_rate", "compiled"):
+        if key in metadata:
+            out[key] = metadata[key]
+    return out
+
+
 @click.command()
 @click.argument("problem_id", envvar="PROBLEM_ID")
 @click.option("--only-server", is_flag=True, help="Only start the server and wait for it to be ready")
 @click.option("--output_path", default="/tmp/grade_junit.xml", help="Path to output the JUNIT XML file")
+@click.option("--metadata_path", default=None, help="Path for grade_metadata.json (default: same dir as output_path)")
 def grade_problem_script(
     problem_id: str,
     output_path: str = None,
+    metadata_path: str = None,
 ):
     """Grade a problem solution and return the grade results."""
     transcript = "dummy transcript"
     grade = asyncio.run(grade_problem(problem_id, transcript))
     with open(output_path, "w") as f:
         f.write(grade.metadata["junit"])
+    # Persist summary metadata for debugging (tests_pass_rate, tests_passed, etc.)
+    meta_path = metadata_path or str(Path(output_path).with_name("grade_metadata.json"))
+    with open(meta_path, "w") as f:
+        json.dump(_metadata_for_debug(grade.metadata, output_path), f, indent=2)
+    logger.info("Grade metadata written to %s", meta_path)
     print(grade)
 
 
@@ -288,6 +312,20 @@ async def validate_problem(problem_id: str) -> tuple[bool, dict[str, any]]:
         logger.info("Validation successful!")
     else:
         logger.error("Validation failed!")
+        # Surface failure summary so it's visible in logs (full XML can be long)
+        if "junit" in result:
+            junit = result["junit"]
+            if "<failure" in junit:
+                start = junit.find("<failure")
+                end = junit.find("</failure>", start)
+                if start != -1 and end != -1:
+                    tag_end = junit.find(">", start) + 1
+                    msg = junit[tag_end:end].strip()
+                    if msg:
+                        print("\n--- Validation failure summary ---", file=sys.stderr)
+                        for line in msg.splitlines()[:20]:
+                            print(line, file=sys.stderr)
+                        print("--- End summary (full output in JUnit XML below) ---\n", file=sys.stderr)
 
     # Print the JUnit XML result if available
     if "junit" in result:

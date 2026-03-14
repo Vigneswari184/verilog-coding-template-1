@@ -64,6 +64,7 @@ class _BashSession:
 
     _started: bool
     _process: asyncio.subprocess.Process
+    _wait_task: asyncio.Task | None
 
     command: str = "/bin/bash"
     _output_delay: float = 0.2  # seconds
@@ -72,6 +73,7 @@ class _BashSession:
     def __init__(self):
         self._started = False
         self._timed_out = False
+        self._wait_task = None
 
     async def start(self):
         if self._started:
@@ -98,12 +100,17 @@ class _BashSession:
         self._timed_out = False
 
     def stop(self):
-        """Terminate the bash shell."""
+        """Terminate the bash shell and schedule wait so the subprocess transport closes cleanly."""
         if not self._started:
             return
         if self._process.returncode is not None:
             return
         self._process.terminate()
+        try:
+            loop = asyncio.get_running_loop()
+            self._wait_task = loop.create_task(self._process.wait())
+        except RuntimeError:
+            pass
 
     def is_alive(self) -> bool:
         """Check if the session is alive and usable."""

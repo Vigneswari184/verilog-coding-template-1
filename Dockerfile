@@ -99,7 +99,7 @@ RUN git config --global user.name "mr agent"
 # 0) Clone the problems repository
 # For private repos, pass GITHUB_TOKEN as build arg
 ARG GITHUB_TOKEN
-ARG REPO_URL=https://github.com/hud-evals/example-verilog-codebase.git
+ARG REPO_URL=https://github.com/Vigneswari184/apb_rtl.git
 ENV random=random6
 RUN cd /home/ubuntu && \
     if [ -n "$GITHUB_TOKEN" ]; then \
@@ -159,6 +159,11 @@ ENV POSTGRES_DB=ubuntu
 FROM setup AS runtime
 
 # prepare for the hud evals mcp server
+
+# Entrypoint: resolve container hostname so sudo works with --network=none
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+ENTRYPOINT ["/entrypoint.sh"]
 
 # copy python files
 COPY ./src /mcp_server/src

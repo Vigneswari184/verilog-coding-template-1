@@ -13,23 +13,15 @@ logger = logging.getLogger(__name__)
 
 PROBLEM_REGISTRY.append(
     ProblemSpec(
-        id="simple_counter",
-        description="""Please implement a simple synchronous counter with reset, enable, and load functionality.
-
-Inputs:
-- clk: Clock signal (rising edge triggered)
-- rst: Synchronous reset signal
-- ena: Enable signal (allows counting)
-- set: Load signal (sets counter to a specific value)
-- din: 8-bit data input (value to load when set is high)
-
-Output:
-- counter: 8-bit counter value
-""",
-        difficulty="easy",
-        base="simple_counter_baseline",
-        test="simple_counter_test",
-        golden="simple_counter_golden",
-        test_files=["tests/test_simple_counter_hidden.py"],
+        id="apb_rtl",
+        description="""Implement an APB subsystem where the apb_top module instantiates and connects the apb_master and 
+        apb_slave modules, enabling read and write transactions over the APB interface with proper clock and reset handling in sources/apb_top.sv
+        Add tests in tests/test_apb_top.py to verify the functionality of the apb_top module.
+        """,
+        difficulty="medium",
+        base="apb_rtl_baseline",
+        test="apb_rtl_test",
+        golden="apb_rtl_golden",
+        test_files=["tests/test_apb_rtl_hidden.py"],
     )
 )

@@ -38,24 +38,15 @@ Problems are defined using the `ProblemSpec` data class with these key fields:
 
 ```python
     ProblemSpec(
-        id="simple_counter", # the unique ID of the problem
-        description="""Please implement a simple synchronous counter that with reset, enable, and load functionality.
-Inputs:
-clk - Clock signal (triggers on rising edge)
-rst - Synchronous reset signal
-ena - Enable signal (allows counting)
-set - Load signal (sets counter to a specific value)
-din - 8-bit data input (value to load when set is high)
-Output:
-counter - 8-bit counter value        
-        
-""", # What you want the agent to do
-        difficulty="easy", # how difficult the problem is
-        # the branch names
-        base="simple_counter_baseline", 
-        test="simple_counter_test",
-        golden="simple_counter_golden",
-        test_files=["tests/test_simple_counter_hidden.py"]
+        id="apb_rtl",  # the unique ID of the problem (must match your registry)
+        description="""Implement an APB subsystem where the apb_top module instantiates and connects
+the apb_master and apb_slave modules, enabling read and write transactions over the APB interface
+with proper clock and reset handling in sources/apb_top.sv. Add tests in tests/test_apb_top.py.""",
+        difficulty="medium",
+        base="apb_rtl_baseline",
+        test="apb_rtl_test",
+        golden="apb_rtl_golden",
+        test_files=["tests/test_apb_rtl_hidden.py"]
     )
 ```
 
@@ -85,23 +76,15 @@ Once you do that, you can add a problem to the registry as follows:
 ```python
 PROBLEM_REGISTRY.append(
     ProblemSpec(
-        id="simple_counter",
-        description="""Please implement a simple synchronous counter that with reset, enable, and load functionality.
-Inputs:
-clk - Clock signal (triggers on rising edge)
-rst - Synchronous reset signal
-ena - Enable signal (allows counting)
-set - Load signal (sets counter to a specific value)
-din - 8-bit data input (value to load when set is high)
-Output:
-counter - 8-bit counter value        
-        
-""",
-        difficulty="easy",
-        base="simple_counter_baseline",
-        test="simple_counter_test",
-        golden="simple_counter_golden",
-        test_files=["tests/test_simple_counter_hidden.py"],
+        id="apb_rtl",
+        description="""Implement an APB subsystem where the apb_top module instantiates and connects
+the apb_master and apb_slave modules, enabling read and write transactions over the APB interface
+with proper clock and reset handling in sources/apb_top.sv. Add tests in tests/test_apb_top.py.""",
+        difficulty="medium",
+        base="apb_rtl_baseline",
+        test="apb_rtl_test",
+        golden="apb_rtl_golden",
+        test_files=["tests/test_apb_rtl_hidden.py"],
     )
 )
 ```
@@ -124,9 +107,13 @@ uv run utils/imagectl3.py --build --validate
 You can specify the exact image you want to test with the `--ids` flag. 
 You can also make this easier to type by using the shorform `-b` flag for `--build` and the shortform `-v` flag for `--validate`.
 ```bash
-uv run utils/imagectl3.py -bv --ids simple_counter
+uv run utils/imagectl3.py -bv --ids apb_rtl
 ```
 Note: ensure your image is built before you try to validate it.
+
+**test.patch / golden.patch:** The Docker build generates `test.patch` (baseline → test branch) and `golden.patch` (baseline → golden branch) the same way as: `git diff <baseline> <test_branch> > test.patch`. The test patch should only add or update the hidden test file (e.g. `tests/test_apb_rtl_hidden.py`). To generate and validate these patches locally against a problems repo, see [scripts/README_test_patch.md](scripts/README_test_patch.md) and run `./scripts/generate_and_validate_test_patch.sh <path-to-problems-repo>` (requires baseline, test, and golden branches in that repo).
+
+**Debugging failed runs:** When grading fails, use the JUnit XML (full pytest stdout/stderr in `system-out` / `system-err`, plus a short failure snippet in the `failure` tag) and optional `grade_metadata.json` (e.g. `tests_pass_rate`, `tests_passed`, `tests_total`) to see why. Inspect assertion errors and “expected X on port Y” to see what the RTL must satisfy. See [scripts/DEBUG_GRADING.md](scripts/DEBUG_GRADING.md).
 
 ## Running Tasks
 

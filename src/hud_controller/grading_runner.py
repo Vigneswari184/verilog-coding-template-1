@@ -9,8 +9,11 @@ This script:
 4. Generates JUnit XML report at /tmp/grading_results.xml
 """
 
+import html
 import logging
 import os
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -20,6 +23,13 @@ from pathlib import Path
 from .utils import merge_junits
 
 logger = logging.getLogger(__name__)
+
+
+def _escape_xml_text(text: str) -> str:
+    """Escape text for safe use inside XML element content."""
+    if not text:
+        return ""
+    return html.escape(text, quote=False)
 
 class GradingRunner:
     """Handles the grading workflow for agent patch testing."""
@@ -49,50 +59,131 @@ class GradingRunner:
         self.grade_working_dir = "/tmp/grading_workspace_" + str(uuid.uuid4())
         self.test_files = test_files
 
+    def _failure_summary(self, stdout: str = "", stderr: str = "", default: str = "Tests failed") -> str:
+        """Extract a one-line summary from pytest output for clearer failure messages."""
+        for line in (stdout or "").splitlines() + (stderr or "").splitlines():
+            if "FAILED" in line or "Error" in line or "CalledProcessError" in line or "AssertionError" in line:
+                return line.strip()
+        return default
+
+    def _failure_debug_snippet(self, stdout: str = "", stderr: str = "", max_lines: int = 25) -> str:
+        """Extract assertion/traceback lines for debugging (expected X on port Y, AssertionError, etc.)."""
+        lines = (stdout or "").splitlines() + (stderr or "").splitlines()
+        out: list[str] = []
+        for i, line in enumerate(lines):
+            s = line.strip()
+            if not s:
+                continue
+            if any(k in s for k in ("FAILED", "AssertionError", "assert ", "expected", "Expected", "got ", "Got ")):
+                out.append(s)
+                # include a few lines of context after
+                for j in range(i + 1, min(i + 4, len(lines))):
+                    if lines[j].strip():
+                        out.append(lines[j].strip())
+                if len(out) >= max_lines:
+                    break
+        if not out:
+            return self._failure_summary(stdout, stderr, "Tests failed (see system-out/system-err for full output)")
+        return "\n".join(out[:max_lines])
+
+    def _parse_tests_pass_fail(self, stdout: str = "", stderr: str = "") -> dict | None:
+        """Parse TESTS=N PASS=P FAIL=F from test output. Returns dict with tests_total, tests_passed, tests_failed, tests_pass_rate or None."""
+        text = (stdout or "") + "\n" + (stderr or "")
+        m = re.search(r"TESTS=(\d+)\s+PASS=(\d+)\s+FAIL=(\d+)", text, re.IGNORECASE)
+        if not m:
+            return None
+        total = int(m.group(1))
+        passed = int(m.group(2))
+        failed = int(m.group(3))
+        rate = (passed / total) if total else 0.0
+        return {"tests_total": total, "tests_passed": passed, "tests_failed": failed, "tests_pass_rate": rate}
+
     def _format_junit_xml(self, test_name: str, failure_message: str | None = None, stdout: str = "", stderr: str = "") -> str:
+        # Escape for XML so build/pytest output is safe in system-out/err and failure tag
+        out_esc = _escape_xml_text(stdout or "")
+        err_esc = _escape_xml_text(stderr or "")
+        fail_esc = _escape_xml_text(failure_message) if failure_message else ""
+        failure_block = f"<failure type='TestFailure'>\n{fail_esc}\n</failure>" if fail_esc else ""
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <testsuites>
   <testsuite name="{test_name}" tests="1" failures="1" errors="0" skipped="0">
     <testcase classname="{test_name}" name="test{test_name}" time="0.0">
-      {f"<failure type='TestFailure'>\n{failure_message}\n</failure>" if failure_message else ""}
-      <system-out>\n{stdout}\n</system-out>
-      <system-err>\n{stderr}\n</system-err>
+      {failure_block}
+      <system-out>\n{out_esc}\n</system-out>
+      <system-err>\n{err_esc}\n</system-err>
     </testcase>
   </testsuite>
 </testsuites>"""
 
+    def _ensure_golden_from_sources(self) -> None:
+        """If tests expect RTL in golden/ but repo uses sources/, copy sources/ to golden/."""
+        workspace = Path(self.grade_working_dir)
+        sources = workspace / "sources"
+        golden = workspace / "golden"
+        if not sources.is_dir():
+            return
+        if golden.is_dir() and any(golden.iterdir()):
+            return
+        logger.info(f"Populating golden/ from sources/ in {self.grade_working_dir}")
+        # Single copytree is faster than iterating; copy (no metadata) is quicker than copy2
+        shutil.copytree(sources, golden, copy_function=shutil.copy)
+
+    def _remove_golden_dir(self) -> None:
+        """Remove the golden/ dir we created (root-owned) so ubuntu can run git clean -fd."""
+        golden = Path(self.grade_working_dir) / "golden"
+        if golden.is_dir():
+            shutil.rmtree(golden, ignore_errors=False)
+
+    # Timeout for a single test run so grading does not hang indefinitely (seconds)
+    TEST_RUN_TIMEOUT = 600
+
     def run_tests(self) -> tuple[bool, str]:
         logger.info(f"Running tests in {self.grade_working_dir}")
-        
-        result = subprocess.run(
-            ["sudo", "-u", "ubuntu", "bash", "-lc", " ".join(self._get_test_command())],
-            cwd=Path(self.grade_working_dir),
-            capture_output=True,
-            text=True,
-        )
-        
+        self._ensure_golden_from_sources()
+
+        logger.info(f"Running pytest (timeout={self.TEST_RUN_TIMEOUT}s)...")
+        try:
+            result = subprocess.run(
+                ["sudo", "-u", "ubuntu", "bash", "-lc", " ".join(self._get_test_command())],
+                cwd=Path(self.grade_working_dir),
+                capture_output=True,
+                text=True,
+                env=dict(os.environ, HOME="/home/ubuntu"),
+                timeout=self.TEST_RUN_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired as e:
+            logger.warning(f"Tests timed out after {self.TEST_RUN_TIMEOUT}s")
+            out = (e.stdout or "") if e.stdout else ""
+            err = (e.stderr or "") if e.stderr else ""
+            failure_msg = f"Tests timed out after {self.TEST_RUN_TIMEOUT}s (increase TEST_RUN_TIMEOUT if needed)"
+            data = {"junit": self._format_junit_xml("Tests", failure_msg, out, err)}
+            return False, data
+
         logger.info(f"Tests completed with code: {result.returncode}")
         logger.info(f"Test output: {result.stdout}")
         logger.info(f"Test error: {result.stderr}")
-        
-        # # [CUSTOMIZE] Set your test results XML file path
-        # xml_file = "[TEST_RESULTS_XML_FILE]"
-        
-        # with open(Path(self.grade_working_dir) / xml_file) as f:
-        #     return f.read()
 
-        # make a single junit xml file with the test results
+        # make a single junit xml file with the test results (full stdout/stderr in system-out/err for debugging)
+        parsed = self._parse_tests_pass_fail(result.stdout, result.stderr)
         if result.returncode != 0:
-            return False, {"junit": self._format_junit_xml("Tests", "Tests failed", result.stdout, result.stderr)}
+            failure_msg = self._failure_debug_snippet(result.stdout, result.stderr)
+            data = {"junit": self._format_junit_xml("Tests", failure_msg, result.stdout, result.stderr)}
         else:
-            return True, {"junit": self._format_junit_xml("Tests", None, result.stdout, result.stderr)}
+            data = {"junit": self._format_junit_xml("Tests", None, result.stdout, result.stderr)}
+        if parsed:
+            data.update(parsed)
+        return (result.returncode == 0), data
 
 
     def _get_build_command(self) -> list[str]:
         return ["true"] # no build needed for this project
 
     def _get_test_command(self) -> list[str]:
-        return ["uv", "run", "--no-sync", "pytest", *self.test_files]
+        return [
+            "uv", "run", "--no-sync", "pytest",
+            "-v", "--tb=long", "-rA",  # verbose, full tracebacks, show all output
+            *self.test_files,
+        ]
 
 
     def run_grading(self) -> tuple[bool, dict]:
@@ -103,9 +194,16 @@ class GradingRunner:
         subprocess.run(["sudo", "-u", "ubuntu", "cp", "-r", self.original_repo_path, self.grade_working_dir], check=True)
         logger.info(f"Copied original repo to {self.grade_working_dir}")
 
-        # step 1.5 get the agent patch
+        # step 1.5 get the agent patch (from agent workspace for metadata)
         logger.info("Getting agent patch")
-        patch = subprocess.run(["sudo", "-u", "ubuntu", "git", "diff"], capture_output=True, text=True).stdout
+        patch = subprocess.run(
+            ["sudo", "-u", "ubuntu", "git", "diff"],
+            capture_output=True,
+            text=True,
+            cwd=self.original_repo_path,
+        ).stdout
+        if not (patch or "").strip():
+            logger.warning("Agent patch is empty (repo at %s may be unmodified)", self.original_repo_path)
 
         # Step 2: apply test patch
         logger.info(f"Applying test patch to {self.grade_working_dir}")
@@ -161,13 +259,14 @@ class GradingRunner:
             # Format compile error as JUnit XML
             xml_content = self._format_junit_xml("AgentPatchCompiles", "Agent patch compilation failed", "".join(build_output), "")
             logger.info(f"Compilation failed with exit code {build_result_code}")
-            return False, {"junit": xml_content, "agent_patch": patch}
-        
+            return False, {"junit": xml_content, "agent_patch": patch, "compiled": False}
+
         logger.info(f"Compiled project successfully in {self.grade_working_dir}")
 
         # Step 4: Run tests
         result, data = self.run_tests()
         data["agent_patch"] = patch
+        data["compiled"] = True  # so grade_problem can report compile vs test failure
         return result, data
 
     def validate_patches(self) -> tuple[bool, dict]:
@@ -202,7 +301,7 @@ class GradingRunner:
         except subprocess.CalledProcessError as e:
             # Format compile error as JUnit XML
             xml_content = self._format_junit_xml("BaselineCompiles", "Baseline compilation failed", e.stdout, e.stderr)
-            logger.info("Baseline compilation failed, returning XML: {xml_content}")
+            logger.info("Baseline compilation failed, returning XML: %s", xml_content)
             return False, {"junit": xml_content}
 
         # Step 3: Apply test patch
@@ -216,6 +315,7 @@ class GradingRunner:
 
         # Step 4: Ensure that the tests fail
         logger.info("Running tests with test patch (expecting failure)")
+        self._ensure_golden_from_sources()
         result = subprocess.run(
             ["sudo", "-u", "ubuntu", "bash", "-lc", " ".join(self._get_test_command())],
             cwd=self.grade_working_dir,
@@ -232,7 +332,8 @@ class GradingRunner:
 
         logger.info("Tests failed as expected with test patch")
 
-        # Step 5: Reset the repo to the baseline
+        # Step 5: Reset the repo to the baseline (remove root-owned golden/ first so git clean succeeds)
+        self._remove_golden_dir()
         logger.info(f"Resetting repo to baseline in {self.grade_working_dir}")
         subprocess.run(
             ["sudo", "-u", "ubuntu", "git", "reset", "--hard"], cwd=self.grade_working_dir, check=True
@@ -243,7 +344,7 @@ class GradingRunner:
         logger.info("Reset repo to baseline successfully")
 
         # Step 6: Apply golden patch
-        logger.info("Applying golden patch from {self.golden_patch_path}")
+        logger.info("Applying golden patch from %s", self.golden_patch_path)
         with open(self.golden_patch_path) as f:
             patch = f.read().encode("utf-8")
         subprocess.run(
@@ -281,6 +382,7 @@ class GradingRunner:
 
         # Step 9: Ensure that the tests pass with golden patch
         logger.info("Running tests with golden patch (expecting success)")
+        self._ensure_golden_from_sources()
         result = subprocess.run(
             ["sudo", "-u", "ubuntu", "bash", "-lc", " ".join(self._get_test_command())],
             cwd=self.grade_working_dir,
@@ -290,12 +392,13 @@ class GradingRunner:
         )
 
         if result.returncode != 0:
-            # Tests failed when they should have passed
+            # Tests failed when they should have passed; include pytest failure line
+            summary = self._failure_summary(
+                result.stdout, result.stderr,
+                default=f"Golden patch did not fix tests (returncode={result.returncode})",
+            )
             xml_content = self._format_junit_xml(
-                "GoldenPatchPassesTests", 
-                f"Golden patch did not fix tests (returncode={result.returncode})", 
-                result.stdout, 
-                result.stderr
+                "GoldenPatchPassesTests", summary, result.stdout, result.stderr
             )
             logger.info(f"Tests failed with golden patch (expected success), returning XML: {xml_content}")
             return False, {"junit": xml_content}
